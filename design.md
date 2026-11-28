@@ -18,6 +18,59 @@ Called inside a public display-config transaction:
 `CGBeginDisplayConfiguration` → `CGSConfigureDisplayEnabled` → `CGCompleteDisplayConfiguration(.forSession)`.
 `.forSession` = change reverts on logout/reboot (safety net).
 
+## Feature 2: Use Notch Area (streaming)
+Goal: app windows (normal and full screen) use the 32-pt strip beside the notch. Mirroring failed (see
+"Investigated and rejected" below). Streaming was verified by prototype on 14" MBP / macOS 26.6 (2026-11-28):
+user saw the red test bar **beside** the notch, pointer smooth and correctly placed, picture native.
+
+### Mechanism
+1. **Virtual display** (private `CGVirtualDisplay*` classes, `CGVirtualDisplay.h`, `-import-objc-header`):
+   name "Clammr Notch Area", vendor/product/serial 0x434C/0x4E41/1, `maxPixels` = panel pixels,
+   `sizeInMillimeters` = `CGDisplayScreenSize(builtin)`, `hiDPI = 1`, modes = current panel size (points) @120 and @60.
+2. **Arrange** (after ~1 s, one transaction): virtual origin = panel's old origin (so it becomes main display when the
+   panel was main, menu bar + Dock move to it); panel origin = (virtual.minX − width, virtual.minY). Then set the
+   virtual mode explicitly (`CGConfigureDisplayWithDisplayMode`, same width/pixelWidth, highest refresh) — macOS
+   remembers a virtual display's last mode per identity. Existing windows keep their global coordinates, which now
+   fall on the virtual display, so they move there automatically (verified: 3/3 windows; no panel-off trick, no
+   Accessibility needed).
+3. **Full-panel window** on the panel: `FullPanelWindow` (borderless `NSWindow` subclass overriding
+   `constrainFrameRect` to return the frame unchanged, `canBecomeKey = false`), frame = panel `NSScreen.frame`
+   (full 982 pt incl. notch strip — verified not clamped), level `.screenSaver`,
+   `[.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]`, `ignoresMouseEvents`, layer-backed view
+   with `contentsGravity = .resize`. Re-framed to the panel screen on every reconcile.
+4. **Stream** (ScreenCaptureKit): `SCShareableContent` → `SCDisplay` with virtual ID → `SCStream`
+   (`SCContentFilter(display:excludingWindows: [])`, width/height = panel pixels, `minimumFrameInterval` 1/120,
+   `showsCursor`, `queueDepth 5`, BGRA). Each frame's `IOSurface` (`CVPixelBufferGetIOSurface`) is set as the
+   view layer's `contents` on main (actions disabled). Frames only arrive on change (~52 fps avg measured).
+   `SCStreamDelegate.didStopWithError` → disable (marks a failure; no auto-retry for 10 s).
+5. **Pointer**: 120 Hz timer reads `CGEvent(source:nil).location`. If it is inside the panel's bounds:
+   came from the virtual display (last position inside virtual) → clamp to the virtual display (shared edge is a wall);
+   came from anywhere else (external monitor) → warp to the 1:1 mapped point on the virtual display.
+   The real pointer therefore always lives on the virtual display; the stream draws it.
+6. **Permission**: Screen Recording. `CGPreflightScreenCaptureAccess()`; if false → `CGRequestScreenCaptureAccess()`
+   and an alert (allow Clammr in System Settings → Privacy & Security → Screen & System Audio Recording; quit and
+   reopen Clammr if it still fails). macOS shows its recording indicator while on.
+
+### Off / safety
+- Off: invalidate timer, `stopCapture` (async, not awaited), `orderOut` overlay, release the `CGVirtualDisplay`
+  **without blocking the main queue** (its teardown runs on main; the prototype blocked main with sleeps/semaphores
+  and took ~20 s). Then, after ~1 s of run-loop time, restore panel origin and original mode (via a same-width
+  step mode if a direct switch is ignored — the 960x600 lesson). Waits use `RunLoop.main.run(until:)`, never
+  `Thread.sleep`, so quit-time teardown also works.
+- Crash: macOS destroys the virtual display with the process; windows return to the panel.
+- `virtualDisplayID` (global, 0 when none) is excluded from `Displays.externals()`.
+- Phases `.off/.starting/.on`; reconcile ignores notch checks while `.starting`.
+- Intent `useNotchArea` (UserDefaults) restored at launch (1 s delay) and after the panel comes back.
+- Panel offline (lid closed / Clammr off switch) → Notch Area off first. Built-in off switch: disable Notch Area,
+  then disable panel ~1 s later.
+- Resolution: uses the panel's mode at enable time; to change resolution, turn Notch Area off, change, turn on.
+
+### UI
+Second switch row "Use Notch Area" (`SwitchRowView`, generalized with title/icon), icon `NotchGlyph` (original
+18x18 template: screen outline + notch, side strips filled when on). Subtitles: "Windows can use the strip beside
+the notch" (on), "Starting…", "Off", "Built-in display is off", "No notch at this resolution",
+"Needs Screen Recording permission".
+
 ## Finding the built-in display
 Disabled displays vanish from `CGGetOnlineDisplayList`, but `CGDisplayIsBuiltin(id)` still returns 1
 for the offline built-in ID (verified on Apple Silicon / macOS 26: ID 1). So:
@@ -25,7 +78,7 @@ for the offline built-in ID (verified on Apple Silicon / macOS 26: ID 1). So:
 2. scan IDs 1…64 for `CGDisplayIsBuiltin(id) == 1`.
 
 ## App
-Single-file AppKit app (`App.swift`), bundle `Clammr.app`, `LSUIElement=true` (no Dock icon).
+AppKit app (`App.swift` + private-API header `CGVirtualDisplay.h`), bundle `Clammr.app`, `LSUIElement=true` (no Dock icon).
 
 Menu bar icon: `ClamIcon` (in App.swift) — original monochrome template image drawn in an 18x18 grid: laptop-base bar, 5-lobe scallop shell (154° fan, R 9.6) hinged at (9,5) with hinge "ears", 4 ribs cut out with `.clear` blend; panel off adds a slash (2.6 clear gap + 1.2 stroke). `isTemplate = true` so macOS tints it for light/dark menu bars. No SF Symbols anywhere in the app.
 Left-click opens menu, rebuilt on every open (`NSMenuDelegate.menuNeedsUpdate`):
@@ -97,5 +150,19 @@ Goal was to let app windows use the 32-pt strip beside the notch (14" MBP, 1512x
   numbers describe the virtual screen, not what the panel shows.
 - Chrome note: Chrome full screen keeps tabs/toolbar and the menu bar at the top while
   View → "Always Show Toolbar in Full Screen" is ticked.
-- Next idea (not built): stream the virtual display into a borderless full-panel window owned by Clammr
+- Follow-up (built, see Feature 2): stream the virtual display into a borderless full-panel window owned by Clammr
   (ScreenCaptureKit, Screen Recording permission), cursor kept on the virtual display. Prototype separately first.
+
+## Feature 2 verification log (2026-11-28, 14" MBP, macOS 26.6, BetterDisplay also running)
+- Prototype (StreamProto): red bar beside notch, pointer smooth, picture native; ~52 fps avg, 3024x1964 frames.
+  Prototype teardown blocked main (semaphore + sleeps) → ~20 s; fixed in app by never blocking main (`pump`).
+- Window migration test: making the virtual display main at the panel's origin moved 3/3 windows onto it without
+  disabling the panel; releasing it moved them back.
+- In Clammr: switch on → red bar beside notch, input normal, all windows present. Quit → panel restored
+  1512x982 @120 at 0,0 within 4 s. Relaunch with intent on → auto-enabled. Switch off → panel restored, windows back.
+- Permission gotcha: `CGPreflightScreenCaptureAccess()` is cached per process (false until relaunch after granting),
+  and every ad-hoc rebuild is a new code identity for TCC. Fix: request at most once per launch, then try SCK anyway;
+  on `SCStreamError.userDeclined` tell the user to allow + quit/reopen. Dev builds: `tccutil reset ScreenCapture local.clammr`.
+- Menu polish: switch rows use fixed geometry (switch pinned 14 pt from the right, labels truncate) so both switches
+  align; `NotchGlyph` drawn on `ClamIcon`'s footprint (same base bar, same height) so the icons match in size.
+- Untested: with an external monitor connected; sleep/wake while on; lid close while on.

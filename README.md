@@ -8,6 +8,8 @@
 
 A tiny macOS menu bar app that turns your MacBook's built-in display **fully off** while an external monitor is connected — lid stays open, keyboard and trackpad stay usable.
 
+It can also **give the strip beside the notch back to your apps**: with *Use Notch Area* on, windows and full-screen apps use the whole screen height instead of stopping below the camera.
+
 ### Menu bar icon
 
 A monochrome clam that adapts to light and dark menu bars. A slash means the built-in display is off.
@@ -24,6 +26,8 @@ A monochrome clam that adapts to light and dark menu bars. A slash means the bui
 ├──────────────────────────────────────┤
 │ 🐚  Built-in Display          [●━━]  │
 │     On · 1 external display          │
+│ ▭   Use Notch Area            [━━●]  │
+│     On · strip beside notch in use   │
 ├──────────────────────────────────────┤
 │ ✓ Keep Off After Wake/Reconnect      │
 │   Launch at Login                    │
@@ -49,8 +53,22 @@ Clammr **detaches** the panel instead: macOS treats it as unplugged, windows mov
 - **Keep Off After Wake/Reconnect** — re-detaches the panel when macOS brings it back after sleep
 - Quitting restores the display
 - Launch at Login
-- Single Swift file, no dependencies, ~350 lines
-- Original artwork drawn in code: app icon (`make_icon.swift`) and menu bar icon (`ClamIcon` in `App.swift`) — no Apple SF Symbols
+- **Use Notch Area** — apps use the full screen height on notched MacBooks (see below)
+- One Swift file plus a small header, no dependencies
+- Original artwork drawn in code: app icon (`make_icon.swift`) and menu icons (`ClamIcon`, `NotchGlyph` in `App.swift`) — no Apple SF Symbols
+
+### Use Notch Area
+
+On notched MacBooks macOS reserves the strip on both sides of the camera for the menu bar — even with the menu bar set to auto-hide, windows can't be moved or resized into it, and full-screen apps stop below it.
+
+With **Use Notch Area** on, Clammr creates a notch-less virtual screen the exact size of your panel (e.g. 1512×982 at 2×, 120 Hz on a 14") and makes it your main screen, so your windows, menu bar and Dock live there with nothing reserved. It then shows that screen's live picture on the whole panel — including the strip beside the notch — pixel for pixel. Your pointer stays on the virtual screen, so clicking and typing work as usual.
+
+- Needs **Screen Recording** permission (System Settings → Privacy & Security → Screen & System Audio Recording). macOS shows its recording indicator while it's on. After allowing it, quit and reopen Clammr once.
+- Existing windows keep their size — use **Window → Fill** to make them full height. In Chrome, untick *View → Always Show Toolbar in Full Screen* so full-screen pages start at the very top.
+- The camera housing still physically covers the top-centre of whatever is drawn there.
+- Costs a little GPU time and about one frame of latency while on.
+- Turning it off, quitting Clammr, closing the lid or turning the built-in display off puts everything back (layout and resolution). If Clammr crashes, macOS removes the virtual screen by itself.
+- Uses the panel's resolution at the moment you turn it on; to change resolution, turn it off, change, turn it on.
 
 ## Requirements
 
@@ -105,12 +123,15 @@ CGSConfigureDisplayEnabled(cfg, builtinID, false)
 CGCompleteDisplayConfiguration(cfg, .forSession)
 ```
 
-A `CGDisplayRegisterReconfigurationCallback` watches for monitors being plugged / unplugged and for sleep / wake, so the app can restore or re-detach the panel. See [design.md](design.md) for full details.
+A `CGDisplayRegisterReconfigurationCallback` watches for monitors being plugged / unplugged and for sleep / wake, so the app can restore or re-detach the panel.
+
+*Use Notch Area* creates a virtual display with the private `CGVirtualDisplay` classes (declared in `CGVirtualDisplay.h`), moves it into the panel's place with `CGConfigureDisplayOrigin`, streams it with ScreenCaptureKit into a borderless window that covers the whole panel, and keeps the pointer on the virtual display. Mirroring the virtual display onto the panel does **not** work — macOS draws mirrors below the notch. See [design.md](design.md) for full details.
 
 ## Caveats
 
-- Uses a **private, undocumented Apple API**. A future macOS update may break it. Not App Store eligible.
-- Not affiliated with Apple. Inspired by the "disconnect display" feature of [BetterDisplay](https://github.com/waydabber/BetterDisplay); Clammr does only this one thing.
+- Uses **private, undocumented Apple APIs**. A future macOS update may break them. Not App Store eligible.
+- Other display tools (e.g. BetterDisplay) running at the same time may also react to Clammr's virtual screen.
+- Not affiliated with Apple. Inspired by the "disconnect display" and virtual-screen features of [BetterDisplay](https://github.com/waydabber/BetterDisplay).
 
 ## License
 

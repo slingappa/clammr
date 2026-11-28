@@ -10,7 +10,8 @@ mkdir -p "$APP/Contents/MacOS"
 # Universal binary (Apple Silicon + Intel), macOS 13+
 BIN=$(mktemp -d)
 for arch in arm64 x86_64; do
-    swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" App.swift -o "$BIN/Clammr-$arch"
+    swiftc -O -swift-version 5 -target "$arch-apple-macos13.0" -import-objc-header CGVirtualDisplay.h \
+        App.swift -o "$BIN/Clammr-$arch"
 done
 lipo -create "$BIN/Clammr-arm64" "$BIN/Clammr-x86_64" -output "$APP/Contents/MacOS/Clammr"
 rm -rf "$BIN"
