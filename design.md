@@ -79,3 +79,23 @@ Panel turned off by another tool (e.g. BetterDisplay) is not touched on quit.
 - Private API: may break on future macOS; not App Store-safe.
 - Unsigned (ad-hoc): first launch may need right-click → Open.
 - Built on Apple Silicon, macOS 26, Swift 6.3.
+
+## Investigated and rejected: using the strip beside the notch (2026-11-28)
+Goal was to let app windows use the 32-pt strip beside the notch (14" MBP, 1512x982 @2x). Findings:
+- WindowServer clamps normal windows to `visibleFrame` (y ≥ 32, height 950) even with menu bar auto-hide;
+  Finder `bounds` and Accessibility `AXPosition {0,0}` both land at y=32.
+- Frida / `task_for_pid` injection (restyle other apps' windows to borderless + screen frame) works but needs SIP off
+  or re-signing apps — rejected.
+- Notch-less virtual display (`CGVirtualDisplay`, 1512x982 @2x 120 Hz) **mirrored** onto the panel: the virtual
+  screen reports full 1512x982 usable, but macOS draws the mirror into the panel's area **below** the notch
+  (user-verified with a red test bar at the top 32 pt: it appeared under the notch). No space gained. Code kept on
+  branch `notch-mirroring-attempt` (commit e6db002).
+- Lessons from that attempt: mode lists need `kCGDisplayShowDuplicateLowResolutionModes` to show @2x modes; macOS
+  remembers a virtual display's last mode per vendor/product/serial, so set it explicitly; on first run the panel was
+  left at 960x600 (BetterDisplay also running) and a direct switch back to 1512x982 was ignored until going via
+  1512x945 — any future attempt must save and restore the panel mode. Verify visually; `NSScreen`/`CGDisplay`
+  numbers describe the virtual screen, not what the panel shows.
+- Chrome note: Chrome full screen keeps tabs/toolbar and the menu bar at the top while
+  View → "Always Show Toolbar in Full Screen" is ticked.
+- Next idea (not built): stream the virtual display into a borderless full-panel window owned by Clammr
+  (ScreenCaptureKit, Screen Recording permission), cursor kept on the virtual display. Prototype separately first.
