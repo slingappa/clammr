@@ -39,8 +39,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key><string>local.clammr</string>
     <key>CFBundleExecutable</key><string>Clammr</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -49,7 +49,16 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-codesign --force --sign - "$APP"
+# Sign with the local "Clammr Local Signing" certificate when present: a stable identity keeps macOS permissions
+# (Screen Recording) across rebuilds. Falls back to ad-hoc signing otherwise.
+IDENTITY="Clammr Local Signing"
+if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
+    codesign --force --sign "$IDENTITY" "$APP"
+    echo "signed with \"$IDENTITY\""
+else
+    codesign --force --sign - "$APP"
+    echo "signed ad-hoc (no \"$IDENTITY\" certificate in keychain)"
+fi
 echo "built ./$APP"
 
 if [ "$1" = "zip" ]; then

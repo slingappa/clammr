@@ -22,7 +22,7 @@ A monochrome clam that adapts to light and dark menu bars. A slash means the bui
 
 ```
 ┌──────────────────────────────────────┐
-│ Clammr 1.0                           │
+│ Clammr 1.1                           │
 ├──────────────────────────────────────┤
 │ 🐚  Built-in Display          [●━━]  │
 │     On · 1 external display          │
