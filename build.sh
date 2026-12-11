@@ -50,16 +50,40 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
+# Rescue helper: same binary in its own tiny app bundle with a different bundle ID, so LaunchServices treats it as a
+# separate app (otherwise a running rescue process makes `open Clammr.app` / Launch at Login a no-op).
+HELPER="$APP/Contents/Helpers/ClammrRescue.app"
+mkdir -p "$HELPER/Contents/MacOS"
+cp "$APP/Contents/MacOS/Clammr" "$HELPER/Contents/MacOS/ClammrRescue"
+cat > "$HELPER/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>ClammrRescue</string>
+    <key>CFBundleIdentifier</key><string>local.clammr.rescue</string>
+    <key>CFBundleExecutable</key><string>ClammrRescue</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSAppSleepDisabled</key><true/>
+</dict>
+</plist>
+EOF
+
 # Sign with the local "Clammr Local Signing" certificate when present: a stable identity keeps macOS permissions
-# (Screen Recording) across rebuilds. Falls back to ad-hoc signing otherwise.
+# (Screen Recording) across rebuilds. Falls back to ad-hoc signing otherwise. Helper first, then the outer app.
 IDENTITY="Clammr Local Signing"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "\"$IDENTITY\""; then
-    codesign --force --sign "$IDENTITY" "$APP"
+    SIGN="$IDENTITY"
     echo "signed with \"$IDENTITY\""
 else
-    codesign --force --sign - "$APP"
+    SIGN="-"
     echo "signed ad-hoc (no \"$IDENTITY\" certificate in keychain)"
 fi
+codesign --force --sign "$SIGN" "$HELPER"
+codesign --force --sign "$SIGN" "$APP"
 echo "built ./$APP"
 
 if [ "$1" = "zip" ]; then

@@ -728,7 +728,13 @@ enum RescueAgent {
     }
 
     static func ensureInstalled() {
-        guard let exe = Bundle.main.executableURL?.path else { return }
+        // The helper bundle (built by build.sh) has its own bundle ID, so LaunchServices keeps it apart from Clammr.
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClammrRescue.app/Contents/MacOS/ClammrRescue")
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
+            clog("rescue agent: helper missing at \(helper.path); not installed")
+            return
+        }
+        let exe = helper.path
         let dict: [String: Any] = [
             "Label": label,
             "ProgramArguments": [exe, "--rescue"],
@@ -1102,7 +1108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--rescue") {
+if CommandLine.arguments.contains("--rescue") || Bundle.main.bundleIdentifier == "local.clammr.rescue" {
     Rescue.run()                               // separate process kept alive by launchd; never returns
 }
 

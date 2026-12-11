@@ -161,7 +161,7 @@ no reliable signal); unplugging it, or sleep/wake (rule 1), restores the panel.
 ### Rescue agent + emergency hotkey ⌃⌥⌘B (added 2026-12-11)
 Last line of defence for anything above failing, Clammr hanging, or Clammr crashing with the panel off (the disable
 outlives the process). Must not depend on the Clammr process, so it is a **separate process**:
-- Same executable, started as `Clammr --rescue` by a per-user LaunchAgent `local.clammr.rescue`
+- Same executable, copied by build.sh into a helper bundle `Clammr.app/Contents/Helpers/ClammrRescue.app` (bundle ID `local.clammr.rescue`, `LSUIElement`), started as `ClammrRescue --rescue` by a per-user LaunchAgent `local.clammr.rescue`. A separate bundle ID is required: when the rescue process ran from Clammr's own bundle, LaunchServices treated Clammr as already running and `open Clammr.app` / Launch at Login did nothing (found in testing). Rescue mode = `--rescue` argument or helper bundle ID;
   (`~/Library/LaunchAgents/local.clammr.rescue.plist`: `ProgramArguments [<exe>, --rescue]`, `RunAtLoad`, `KeepAlive`,
   `ProcessType Interactive`, `LimitLoadToSessionType Aqua`). The main app writes/refreshes the plist at every launch
   (executable path may change) and (re)loads it with `launchctl bootout` + `launchctl bootstrap gui/<uid>`.
@@ -241,3 +241,5 @@ Goal was to let app windows use the 32-pt strip beside the notch (14" MBP, 1512x
 Verified 2026-12-11 (HDMI unplugged, panel only, Notch Area on): (1) ⌃⌥⌘B via System Events → rescue killed main
 Clammr in 30 ms, virtual display gone, panel on, rescue still running under launchd. (2) Main Clammr not running,
 panel disabled with no display left → rescue watchdog saw placeholder display 102, re-enabled panel ID 1 ~1.5 s later.
+Retest with helper bundle (2026-12-11): ⌃⌥⌘B killed main Clammr (30 ms), panel on; `open Clammr.app` then started the
+main app normally while ClammrRescue kept running (same pid), agent not reinstalled (plist up to date).
