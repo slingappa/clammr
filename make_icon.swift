@@ -4,7 +4,9 @@
 import AppKit
 
 let S: CGFloat = 1024
-let out = CommandLine.arguments.dropFirst().first ?? "icon_1024.png"
+// Usage: swift make_icon.swift [--rescue] out.png
+let rescue = CommandLine.arguments.contains("--rescue")
+let out = CommandLine.arguments.dropFirst().first { !$0.hasPrefix("--") } ?? "icon_1024.png"
 
 let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(S), pixelsHigh: Int(S),
                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -103,6 +105,26 @@ ctx.restoreGState()
 
 // rim outline
 ctx.addPath(shell); ctx.setStrokeColor(rgb(0xB8654A, 0.6)); ctx.setLineWidth(6); ctx.strokePath()
+
+// "Clammr Rescue" variant: red rescue badge with a white cross, bottom-right, so the helper is told apart from
+// Clammr in Login Items / Activity Monitor.
+if rescue {
+    let c = CGPoint(x: 748, y: 276), r: CGFloat = 176
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -8), blur: 20, color: rgb(0x000000, 0.45))
+    ctx.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+    ctx.setFillColor(rgb(0xD93A3A)); ctx.fillPath()
+    ctx.restoreGState()
+    ctx.addEllipse(in: CGRect(x: c.x - r + 16, y: c.y - r + 16, width: 2 * (r - 16), height: 2 * (r - 16)))
+    ctx.setStrokeColor(rgb(0xFFFFFF, 0.85)); ctx.setLineWidth(12); ctx.strokePath()
+    let arm: CGFloat = 92, thick: CGFloat = 46
+    ctx.setFillColor(rgb(0xFFFFFF))
+    ctx.addPath(CGPath(roundedRect: CGRect(x: c.x - thick / 2, y: c.y - arm, width: thick, height: 2 * arm),
+                       cornerWidth: 8, cornerHeight: 8, transform: nil))
+    ctx.addPath(CGPath(roundedRect: CGRect(x: c.x - arm, y: c.y - thick / 2, width: 2 * arm, height: thick),
+                       cornerWidth: 8, cornerHeight: 8, transform: nil))
+    ctx.fillPath()
+}
 
 NSGraphicsContext.restoreGraphicsState()
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: out))

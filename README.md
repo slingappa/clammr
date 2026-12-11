@@ -22,13 +22,14 @@ A monochrome clam that adapts to light and dark menu bars. A slash means the bui
 
 ```
 ┌──────────────────────────────────────┐
-│ Clammr 1.1                           │
+│ Clammr 1.2                           │
 ├──────────────────────────────────────┤
 │ 🐚  Built-in Display          [●━━]  │
 │     On · 1 external display          │
 │ ▭   Use Notch Area            [━━●]  │
 │     On · strip beside notch in use   │
 ├──────────────────────────────────────┤
+│   Emergency restore: ⌃⌥⌘B            │
 │ ✓ Keep Off After Wake/Reconnect      │
 │   Launch at Login                    │
 ├──────────────────────────────────────┤
@@ -115,11 +116,12 @@ Other ways out: plug the external monitor back in, quit Clammr, or log out / res
 
 Diagnostics are written to `~/Library/Logs/Clammr.log`.
 
-The helper is a per-user LaunchAgent (`local.clammr.rescue`) that Clammr installs at launch. To remove it:
+The helper is **Clammr Rescue** (red-cross icon). Clammr installs it at launch into `~/Library/Application Support/Clammr/` and runs it as a per-user LaunchAgent (`local.clammr.rescue`), so it shows up separately in System Settings → General → Login Items. To remove it:
 
 ```sh
 launchctl bootout gui/$(id -u)/local.clammr.rescue
 rm ~/Library/LaunchAgents/local.clammr.rescue.plist
+rm -rf ~/Library/Application\ Support/Clammr
 ```
 
 ## How it works

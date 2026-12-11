@@ -720,21 +720,52 @@ enum Rescue {
     }
 }
 
-/// Installs/refreshes the per-user LaunchAgent that keeps `Clammr --rescue` running.
+/// Installs/refreshes "Clammr Rescue" and the per-user LaunchAgent that keeps it running.
+/// The helper is copied out of Clammr.app to ~/Library/Application Support/Clammr/ so Login Items lists it under its
+/// own name and icon (inside Clammr.app it showed up as a second "Clammr"). The copy is refreshed, and the helper
+/// restarted, whenever Clammr ships a different helper.
 enum RescueAgent {
     static let label = "local.clammr.rescue"
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
     }
+    static var installedURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Clammr/Clammr Rescue.app")
+    }
 
     static func ensureInstalled() {
-        // The helper bundle (built by build.sh) has its own bundle ID, so LaunchServices keeps it apart from Clammr.
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ClammrRescue.app/Contents/MacOS/ClammrRescue")
-        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
-            clog("rescue agent: helper missing at \(helper.path); not installed")
+        let fm = FileManager.default
+        let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Clammr Rescue.app")
+        let exeRel = "Contents/MacOS/ClammrRescue"
+        guard fm.isExecutableFile(atPath: bundled.appendingPathComponent(exeRel).path) else {
+            clog("rescue agent: helper missing in \(bundled.path); not installed")
             return
         }
-        let exe = helper.path
+        let domain = "gui/\(getuid())"
+
+        // Copy (or refresh) the helper when its executable or Info.plist differs from the bundled one.
+        func same(_ rel: String) -> Bool {
+            guard let a = try? Data(contentsOf: bundled.appendingPathComponent(rel)),
+                  let b = try? Data(contentsOf: installedURL.appendingPathComponent(rel)) else { return false }
+            return a == b
+        }
+        var helperUpdated = false
+        if !same(exeRel) || !same("Contents/Info.plist") {
+            _ = launchctl(["bootout", "\(domain)/\(label)"])        // stop the old helper before replacing it
+            try? fm.removeItem(at: installedURL)
+            do {
+                try fm.createDirectory(at: installedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: bundled, to: installedURL)
+                helperUpdated = true
+                clog("rescue agent: helper copied to \(installedURL.path)")
+            } catch {
+                clog("rescue agent: copy failed \(error)")
+                return
+            }
+        }
+
+        let exe = installedURL.appendingPathComponent(exeRel).path
         let dict: [String: Any] = [
             "Label": label,
             "ProgramArguments": [exe, "--rescue"],
@@ -744,9 +775,8 @@ enum RescueAgent {
             "LimitLoadToSessionType": "Aqua",
         ]
         guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else { return }
-        let domain = "gui/\(getuid())"
         let current = try? Data(contentsOf: plistURL)
-        if current == data && launchctl(["print", "\(domain)/\(label)"]) == 0 { return }   // up to date and running
+        if current == data && !helperUpdated && launchctl(["print", "\(domain)/\(label)"]) == 0 { return }   // up to date
         try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         do { try data.write(to: plistURL) } catch { clog("rescue agent: write failed \(error)"); return }
         _ = launchctl(["bootout", "\(domain)/\(label)"])

@@ -161,10 +161,18 @@ no reliable signal); unplugging it, or sleep/wake (rule 1), restores the panel.
 ### Rescue agent + emergency hotkey ⌃⌥⌘B (added 2026-12-11)
 Last line of defence for anything above failing, Clammr hanging, or Clammr crashing with the panel off (the disable
 outlives the process). Must not depend on the Clammr process, so it is a **separate process**:
-- Same executable, copied by build.sh into a helper bundle `Clammr.app/Contents/Helpers/ClammrRescue.app` (bundle ID `local.clammr.rescue`, `LSUIElement`), started as `ClammrRescue --rescue` by a per-user LaunchAgent `local.clammr.rescue`. A separate bundle ID is required: when the rescue process ran from Clammr's own bundle, LaunchServices treated Clammr as already running and `open Clammr.app` / Launch at Login did nothing (found in testing). Rescue mode = `--rescue` argument or helper bundle ID;
-  (`~/Library/LaunchAgents/local.clammr.rescue.plist`: `ProgramArguments [<exe>, --rescue]`, `RunAtLoad`, `KeepAlive`,
-  `ProcessType Interactive`, `LimitLoadToSessionType Aqua`). The main app writes/refreshes the plist at every launch
-  (executable path may change) and (re)loads it with `launchctl bootout` + `launchctl bootstrap gui/<uid>`.
+- **"Clammr Rescue"**: same executable, packaged by build.sh as `Clammr.app/Contents/Helpers/Clammr Rescue.app`
+  (bundle ID `local.clammr.rescue`, executable `ClammrRescue`, `LSUIElement`, own icon `RescueIcon.icns` = app icon +
+  red rescue badge via `make_icon.swift --rescue`). Rescue mode = `--rescue` argument or that bundle ID.
+  Two lessons from testing: (1) it needs its own bundle ID — running the rescue process from Clammr's own bundle made
+  LaunchServices treat Clammr as already running, so `open Clammr.app` / Launch at Login did nothing; (2) it must run
+  from **outside** Clammr.app — Login Items (BTM) names a LaunchAgent after the outermost app bundle, so a helper inside
+  Clammr.app appeared as a second "Clammr" with the same icon. So at every launch `RescueAgent.ensureInstalled()`
+  copies it to `~/Library/Application Support/Clammr/Clammr Rescue.app` when the bundled executable or Info.plist
+  differs (bootout first, so the old helper is stopped), which also guarantees the running helper matches the build.
+- LaunchAgent `~/Library/LaunchAgents/local.clammr.rescue.plist`: `ProgramArguments [<copied exe>, --rescue]`,
+  `RunAtLoad`, `KeepAlive`, `ProcessType Interactive`, `LimitLoadToSessionType Aqua`; (re)loaded with
+  `launchctl bootout` + `launchctl bootstrap gui/<uid>` when the plist changed, the helper was updated, or it isn't running.
 - `--rescue` mode (top of `main`, before any AppDelegate): `NSApplication` with activation policy `.prohibited`
   (no Dock icon, no menu bar item), Carbon `RegisterEventHotKey` for ⌃⌥⌘B (`kVK_ANSI_B`, control+option+command;
   works without Accessibility permission), and its own watchdog every 3 s.
@@ -178,12 +186,15 @@ outlives the process). Must not depend on the Clammr process, so it is a **separ
 - `Displays.builtinID()` falls back to ID 1 when nothing was ever seen and ID 1 is unknown (-1): Apple-silicon panels
   are display 1; a fresh rescue process may start in the forgotten state.
 - Menu shows a disabled hint row "Emergency restore: ⌃⌥⌘B".
-- Remove: `launchctl bootout gui/$(id -u)/local.clammr.rescue; rm ~/Library/LaunchAgents/local.clammr.rescue.plist`.
+- Remove: `launchctl bootout gui/$(id -u)/local.clammr.rescue; rm ~/Library/LaunchAgents/local.clammr.rescue.plist;
+  rm -rf ~/Library/Application\ Support/Clammr`.
+- Verified 2026-12-11: Login Items shows "Clammr" (app) and "Clammr Rescue" (legacy agent, own icon); helper runs from
+  Application Support; ⌃⌥⌘B → Clammr killed in 30 ms, panel on, helper alive; Clammr reopens normally.
 
 ## Safety rules
 1. Never disable when no external display is online.
 2. Auto-restore when last external disappears.
-3. Recovery if stuck black: quit app (Activity Monitor / `killall Clammr` blind in Terminal), log out, or reboot.
+3. Recovery if stuck black: ⌃⌥⌘B (Clammr Rescue), unplug/replug the external, quit Clammr, log out, or reboot.
 
 ## Files
 - `README.md` — user-facing overview, build, usage, recovery.

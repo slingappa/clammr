@@ -16,18 +16,23 @@ done
 lipo -create "$BIN/Clammr-arm64" "$BIN/Clammr-x86_64" -output "$APP/Contents/MacOS/Clammr"
 rm -rf "$BIN"
 
-# App icon: render original artwork from make_icon.swift -> .iconset -> .icns
+# Icons: render original artwork from make_icon.swift -> .iconset -> .icns
+# make_icns <output.icns> [--rescue]
+make_icns() {
+    local T
+    T=$(mktemp -d)
+    swift make_icon.swift $2 "$T/icon_1024.png" >/dev/null
+    mkdir "$T/icon.iconset"
+    for s in 16 32 128 256 512; do
+        sips -z $s $s "$T/icon_1024.png" --out "$T/icon.iconset/icon_${s}x${s}.png" >/dev/null
+        d=$((s * 2))
+        sips -z $d $d "$T/icon_1024.png" --out "$T/icon.iconset/icon_${s}x${s}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$T/icon.iconset" -o "$1"
+    rm -rf "$T"
+}
 mkdir -p "$APP/Contents/Resources"
-TMP=$(mktemp -d)
-swift make_icon.swift "$TMP/icon_1024.png" >/dev/null
-mkdir "$TMP/AppIcon.iconset"
-for s in 16 32 128 256 512; do
-    sips -z $s $s "$TMP/icon_1024.png" --out "$TMP/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
-    d=$((s * 2))
-    sips -z $d $d "$TMP/icon_1024.png" --out "$TMP/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
-done
-iconutil -c icns "$TMP/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$TMP"
+make_icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,8 +44,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key><string>local.clammr</string>
     <key>CFBundleExecutable</key><string>Clammr</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1</string>
-    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>1.2</string>
+    <key>CFBundleVersion</key><string>3</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -50,24 +55,31 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# Rescue helper: same binary in its own tiny app bundle with a different bundle ID, so LaunchServices treats it as a
-# separate app (otherwise a running rescue process makes `open Clammr.app` / Launch at Login a no-op).
-HELPER="$APP/Contents/Helpers/ClammrRescue.app"
-mkdir -p "$HELPER/Contents/MacOS"
+# Rescue helper "Clammr Rescue": same binary in its own app bundle with its own bundle ID, name and icon (red rescue
+# badge). Separate bundle ID: otherwise a running rescue process makes `open Clammr.app` / Launch at Login a no-op.
+# Clammr copies it to ~/Library/Application Support/Clammr/ and runs it from there, so Login Items lists it under its
+# own name and icon instead of as a second "Clammr".
+HELPER="$APP/Contents/Helpers/Clammr Rescue.app"
+mkdir -p "$HELPER/Contents/MacOS" "$HELPER/Contents/Resources"
 cp "$APP/Contents/MacOS/Clammr" "$HELPER/Contents/MacOS/ClammrRescue"
-cat > "$HELPER/Contents/Info.plist" <<'EOF'
+make_icns "$HELPER/Contents/Resources/RescueIcon.icns" --rescue
+VERSION=$(defaults read "$PWD/$APP/Contents/Info" CFBundleShortVersionString)
+cat > "$HELPER/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleName</key><string>ClammrRescue</string>
+    <key>CFBundleName</key><string>Clammr Rescue</string>
+    <key>CFBundleDisplayName</key><string>Clammr Rescue</string>
     <key>CFBundleIdentifier</key><string>local.clammr.rescue</string>
     <key>CFBundleExecutable</key><string>ClammrRescue</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>CFBundleIconFile</key><string>RescueIcon</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
     <key>NSAppSleepDisabled</key><true/>
+    <key>NSHumanReadableCopyright</key><string>Emergency restore for Clammr: Control-Option-Command-B</string>
 </dict>
 </plist>
 EOF
