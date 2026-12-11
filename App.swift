@@ -15,6 +15,28 @@ let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? S
 /// ID of Clammr's own virtual display while "Use Notch Area" is on, else 0. Never counted as an external monitor.
 var virtualDisplayID: CGDirectDisplayID = 0
 
+/// Append a timestamped line to ~/Library/Logs/Clammr.log (NSLog output of this app is not visible in `log show`).
+func clog(_ message: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Clammr.log")
+    let df = DateFormatter()
+    df.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+    let line = "\(df.string(from: Date())) \(message)\n"
+    if let h = try? FileHandle(forWritingTo: url) {
+        h.seekToEndOfFile()
+        h.write(line.data(using: .utf8)!)
+        try? h.close()
+    } else {
+        try? line.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
+/// One-line snapshot of the display state for the log.
+func displayState() -> String {
+    let ids = Displays.online()
+    let list = ids.map { "\($0)\(CGDisplayIsBuiltin($0) != 0 ? "b" : "")\($0 == virtualDisplayID ? "v" : "")" }
+    return "online=[\(list.joined(separator: ","))] builtinOn=\(Displays.builtinOn) externals=\(Displays.externals().count)"
+}
+
 /// Runs the main run loop for `seconds` instead of blocking it (CGVirtualDisplay teardown needs the main queue).
 func pump(_ seconds: Double) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
 
@@ -37,18 +59,29 @@ enum Displays {
         online().filter { CGDisplayIsBuiltin($0) == 0 && $0 != virtualDisplayID }
     }
 
-    /// Built-in ID even when offline: CGDisplayIsBuiltin still answers for disabled IDs.
+    private static let idLock = NSLock()
+    private static var lastBuiltinID: CGDirectDisplayID?
+
+    /// Built-in ID even when offline: CGDisplayIsBuiltin still answers for disabled IDs — except when the last
+    /// external goes away while the panel is disabled. Then WindowServer forgets the panel entirely
+    /// (CGDisplayIsBuiltin/IsOnline return -1, a placeholder display appears), yet re-enabling the remembered ID
+    /// still works (verified 2026-12-11: panel back ~1 s later). So remember the ID whenever it is seen.
     static func builtinID() -> CGDirectDisplayID? {
-        if let id = onlineBuiltin() { return id }
-        return (1...64).map { CGDirectDisplayID($0) }.first { CGDisplayIsBuiltin($0) == 1 }
+        let found = onlineBuiltin() ?? (1...64).map { CGDirectDisplayID($0) }.first { CGDisplayIsBuiltin($0) == 1 }
+        idLock.lock(); defer { idLock.unlock() }
+        if let found { lastBuiltinID = found; return found }
+        return lastBuiltinID
     }
 
     static var builtinOn: Bool { onlineBuiltin() != nil }
 
     @discardableResult
     static func setBuiltin(_ enabled: Bool) -> Bool {
-        guard let id = builtinID() else { NSLog("Clammr: built-in display not found"); return false }
-        return configure { CGSConfigureDisplayEnabled($0, id, enabled) }
+        guard let id = builtinID() else { clog("setBuiltin(\(enabled)): built-in display not found"); return false }
+        var err = CGError.success
+        let ok = configure { c in err = CGSConfigureDisplayEnabled(c, id, enabled); return err }
+        clog("setBuiltin(\(enabled)) id=\(id) cgsErr=\(err.rawValue) ok=\(ok)")
+        return ok
     }
 
     /// All modes including the @2x (HiDPI) ones, which macOS hides without this option.
@@ -61,14 +94,17 @@ enum Displays {
     @discardableResult
     static func configure(_ body: (CGDisplayConfigRef) -> CGError) -> Bool {
         var cfg: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&cfg) == .success, let c = cfg else { return false }
+        let b = CGBeginDisplayConfiguration(&cfg)
+        guard b == .success, let c = cfg else { clog("configure: begin failed \(b.rawValue)"); return false }
         let err = body(c)
         guard err == .success else {
             CGCancelDisplayConfiguration(c)
-            NSLog("Clammr: display configuration error %d", err.rawValue)
+            clog("configure: body error \(err.rawValue)")
             return false
         }
-        return CGCompleteDisplayConfiguration(c, .forSession) == .success
+        let done = CGCompleteDisplayConfiguration(c, .forSession)
+        if done != .success { clog("configure: complete failed \(done.rawValue)") }
+        return done == .success
     }
 }
 
@@ -128,8 +164,11 @@ final class NotchArea {
     private var restorePending = false
     private var lastFailure: Date?
     private var requestedPermission = false
+    /// True while the current start attempt was triggered by the user flipping the switch (only then may it alert).
+    private var attemptIsUserInitiated = false
     var onChange: (() -> Void)?
-    var onError: ((String) -> Void)?
+    /// (message, userInitiated). Automatic failures must never block the main thread with a modal alert.
+    var onError: ((String, Bool) -> Void)?
 
     init() {
         sink.onStop = { [weak self] err in self?.fail("Screen streaming stopped: \(err.localizedDescription)") }
@@ -152,6 +191,7 @@ final class NotchArea {
     func enable(userInitiated: Bool) {
         guard phase == .off, !restorePending, let id = Displays.onlineBuiltin(), Self.builtinHasNotch(),
               let cur = CGDisplayCopyDisplayMode(id) else { return }
+        attemptIsUserInitiated = userInitiated
         // CGPreflightScreenCaptureAccess() is cached per process: it stays false after the user grants access until
         // Clammr is relaunched. So ask at most once per launch, then just try — ScreenCaptureKit checks the live
         // permission and fails with a clear error if it's really missing.
@@ -251,6 +291,7 @@ final class NotchArea {
                     guard let self, self.generation == gen, self.virtual != nil else { s.stopCapture { _ in }; return }
                     self.stream = s
                     self.phase = .on
+                    self.attemptIsUserInitiated = false
                     self.onChange?()
                 }
             } catch {
@@ -377,10 +418,12 @@ final class NotchArea {
     }
 
     private func fail(_ message: String) {
-        NSLog("Clammr: %@", message)
+        clog("notch failure: \(message)")
+        let user = attemptIsUserInitiated && phase == .starting
+        attemptIsUserInitiated = false
         lastFailure = Date()
         disable()
-        onError?(message)
+        onError?(message, user)
     }
 }
 
@@ -555,17 +598,49 @@ final class SwitchRowView: NSView {
     }
 }
 
+// MARK: - Panel guard (thread-safe; read by the background watchdog)
+
+/// Remembers which external monitors were connected when Clammr switched the panel off. The panel must come back
+/// as soon as all of them are gone — displays that appear later (macOS's placeholder screen when nothing is left,
+/// other tools' virtual screens) do not count. Seen 2026-12-11: unplugging HDMI produced a phantom display.
+final class PanelGuard {
+    private let lock = NSLock()
+    private var armed = false
+    private var externalsAtOff = Set<CGDirectDisplayID>()
+
+    func arm(_ externals: [CGDirectDisplayID]) {
+        lock.lock(); armed = true; externalsAtOff = Set(externals); lock.unlock()
+    }
+
+    func disarm() {
+        lock.lock(); armed = false; externalsAtOff = []; lock.unlock()
+    }
+
+    /// Panel offline AND (no external at all, OR none of the monitors it was switched off for is online).
+    func shouldRestore() -> Bool {
+        guard !Displays.builtinOn else { return false }
+        let now = Set(Displays.externals())
+        if now.isEmpty { return true }
+        lock.lock(); defer { lock.unlock() }
+        return armed && !externalsAtOff.isEmpty && now.isDisjoint(with: externalsAtOff)
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var wantOff = false
+    /// True between "switch off" and the delayed panel-off when Notch Area was on (prevents its auto-restart).
+    private var pendingOff = false
+    private let panelGuard = PanelGuard()
+    private var watchdogSource: DispatchSourceTimer?
+    private var notchError: String?
     private var pending: DispatchWorkItem?
     private var signalSources: [DispatchSourceSignal] = []
     private weak var builtinRow: SwitchRowView?
     private weak var notchRow: SwitchRowView?
     private let notch = NotchArea()
-    private var watchdog: Timer?
     private var appActivity: NSObjectProtocol?
 
     private var keepOff: Bool {
@@ -580,12 +655,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        clog("launch \(appVersion): \(displayState()) builtinID=\(Displays.builtinID().map(String.init) ?? "none")")
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
         notch.onChange = { [weak self] in self?.refreshIcon() }
-        notch.onError = { [weak self] msg in self?.showAlert("Use Notch Area", msg) }
+        notch.onError = { [weak self] msg, userInitiated in
+            guard let self else { return }
+            self.notchError = msg
+            self.refreshIcon()
+            if userInitiated { self.showAlert("Use Notch Area", msg) }   // never modal for automatic failures
+        }
         refreshIcon()
 
         let me = Unmanaged.passUnretained(self).toOpaque()
@@ -611,14 +692,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wsnc.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
-        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.watchdogTick() }
-        t.tolerance = 0.5
-        RunLoop.main.add(t, forMode: .common)
-        watchdog = t
+        startWatchdog()
 
         if useNotch {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self, Displays.builtinOn, !self.wantOff, self.notch.canAutoEnable else { return }
+                guard let self, Displays.builtinOn, !self.wantOff, !self.pendingOff, self.notch.canAutoEnable else { return }
                 self.notch.enable(userInitiated: false)
             }
         }
@@ -631,14 +709,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: never a black screen
 
+    /// Switch the panel off and remember which monitors it was switched off for.
+    @discardableResult
+    private func turnPanelOff() -> Bool {
+        let ext = Displays.externals()
+        guard !ext.isEmpty else { return false }
+        let ok = Displays.setBuiltin(false)
+        if ok { panelGuard.arm(ext); wantOff = true }
+        return ok
+    }
+
+    /// Watchdog on its own queue, every 2 s: independent of the main thread (a modal dialog or a busy main
+    /// thread cannot stop it) and of display-change notifications.
+    private func startWatchdog() {
+        let src = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "clammr.watchdog"))
+        src.schedule(deadline: .now() + 2, repeating: 2, leeway: .milliseconds(500))
+        src.setEventHandler { [weak self] in
+            guard let self, self.panelGuard.shouldRestore() else { return }
+            clog("watchdog: \(displayState()) → restore panel")
+            for attempt in 1...3 {
+                Displays.setBuiltin(true)
+                Thread.sleep(forTimeInterval: 0.4)      // background queue: safe to wait here
+                if Displays.builtinOn { break }
+                clog("watchdog: attempt \(attempt) failed: \(displayState())")
+            }
+            guard Displays.builtinOn else { clog("watchdog: GAVE UP"); return }
+            self.panelGuard.disarm()
+            DispatchQueue.main.async { self.wantOff = false; self.refreshIcon() }
+        }
+        src.resume()
+        watchdogSource = src
+    }
+
     /// Bring the panel back, verify, retry up to 3 times.
     private func restoreBuiltin(attempt: Int = 1) {
-        if Displays.builtinOn { wantOff = false; refreshIcon(); return }
+        clog("restoreBuiltin attempt \(attempt): \(displayState())")
+        if Displays.builtinOn { wantOff = false; panelGuard.disarm(); refreshIcon(); return }
         Displays.setBuiltin(true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self else { return }
+            clog("restoreBuiltin after attempt \(attempt): \(displayState())")
             if Displays.builtinOn || attempt >= 3 {
-                if !Displays.builtinOn { NSLog("Clammr: could not re-enable the built-in display") }
+                if !Displays.builtinOn { clog("restoreBuiltin: GAVE UP, built-in still off") } else { self.panelGuard.disarm() }
                 self.wantOff = false
                 self.refreshIcon()
             } else {
@@ -647,20 +759,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    /// Runs every 2 s regardless of notifications: panel off with no external monitor → restore.
-    private func watchdogTick() {
-        if !Displays.builtinOn && Displays.externals().isEmpty { restoreBuiltin() }
-    }
-
     /// Never sleep with the panel off: if the external is gone on wake, the panel is simply on.
     /// With "Keep Off After Wake" and an external still there, reconcile() turns it off again after wake.
     @objc private func willSleep(_ note: Notification) {
+        clog("willSleep: wantOff=\(wantOff) \(displayState())")
         guard wantOff, !Displays.builtinOn else { return }
         Displays.setBuiltin(true)
         if !keepOff { wantOff = false }
     }
 
     @objc private func didWake(_ note: Notification) {
+        clog("\(note.name.rawValue): \(displayState())")
         reconcile()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reconcile() }
     }
@@ -675,22 +784,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func reconcile() {
+        clog("reconcile: wantOff=\(wantOff) notch=\(notch.phase) \(displayState())")
         // Notch Area first: never leave a virtual screen holding windows without the panel.
         switch notch.phase {
         case .on, .starting:
             if !Displays.builtinOn { notch.disable() } else { notch.refreshOverlayFrame() }
         case .off:
-            if useNotch && Displays.builtinOn && !wantOff && notch.canAutoEnable {
+            if useNotch && Displays.builtinOn && !wantOff && !pendingOff && notch.canAutoEnable {
                 notch.enable(userInitiated: false)   // panel back (lid opened / switched on)
             }
         }
 
         let externals = Displays.externals()
-        if !Displays.builtinOn && externals.isEmpty {
-            restoreBuiltin()                   // HDMI unplugged: never leave user with no screen
-        } else if wantOff && keepOff && Displays.builtinOn && !externals.isEmpty {
+        if panelGuard.shouldRestore() {
+            restoreBuiltin()                   // monitors gone: never leave the user with no screen
+        } else if wantOff && keepOff && !pendingOff && Displays.builtinOn && !externals.isEmpty {
             notch.disable()
-            Displays.setBuiltin(false)         // macOS re-enabled panel after wake/lid
+            turnPanelOff()                     // macOS re-enabled panel after wake/lid
         }
         refreshIcon()
     }
@@ -713,6 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if !on { return (false, false, "Built-in display is off") }
                 if !NotchArea.builtinHasNotch() { return (false, false, "No notch at this resolution") }
                 if !NotchArea.hasPermission { return (false, true, "Needs Screen Recording access") }
+                if notchError != nil { return (false, true, "Off · last start failed") }
                 return (false, true, "Off")
             }
         }()
@@ -782,19 +893,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if sender.state == .off {
             guard Displays.builtinOn, !Displays.externals().isEmpty else { return refreshIcon() }
             if notch.phase != .off {
-                // Tear down Notch Area first; disable the panel once the layout has settled.
+                // Tear down Notch Area first; disable the panel once the layout has settled. pendingOff stops
+                // reconcile() from restarting Notch Area (or applying keep-off) in between.
+                pendingOff = true
                 notch.disable()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    guard let self, Displays.builtinOn, !Displays.externals().isEmpty else { return }
-                    self.wantOff = Displays.setBuiltin(false)
+                    guard let self else { return }
+                    self.pendingOff = false
+                    if Displays.builtinOn { self.turnPanelOff() }
                     self.refreshIcon()
                 }
                 return refreshIcon()
             }
-            wantOff = Displays.setBuiltin(false)
+            turnPanelOff()
         } else if !Displays.builtinOn {
             Displays.setBuiltin(true)          // reconcile() re-enables Notch Area if wanted
             wantOff = false
+            panelGuard.disarm()
         }
         refreshIcon()
     }
@@ -802,6 +917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func notchSwitchChanged(_ sender: NSSwitch) {
         if sender.state == .on {
             useNotch = true
+            notchError = nil
             notch.enable(userInitiated: true)
         } else {
             useNotch = false

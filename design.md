@@ -121,12 +121,40 @@ Defences, layered:
    is present; otherwise the panel simply stays on.
 2. **Wake hooks**: `NSWorkspace.didWakeNotification` and `screensDidWakeNotification` → `reconcile()` immediately and
    again after 2 s (no debounce).
-3. **Watchdog**: `Timer` every 2 s (tolerance 0.5 s, `.common` run-loop mode): panel offline AND no external online →
-   restore. Independent of any notification.
+3. **Watchdog**: `DispatchSourceTimer` on its own serial queue ("clammr.watchdog"), every 2 s (leeway 0.5 s):
+   `PanelGuard.shouldRestore()` → `setBuiltin(true)`, 0.4 s wait, up to 3 tries, then `disarm()` and update UI on main.
+   Runs off the main thread so a modal alert or busy main thread cannot stop it (a main-thread `Timer` did get stuck
+   behind an invisible `NSAlert.runModal`, see incident 2).
+3a. **PanelGuard** (lock-protected): `turnPanelOff()` records `externalsAtOff` = the external IDs online when Clammr
+   switched the panel off. `shouldRestore()` = panel offline AND (no externals at all, OR none of `externalsAtOff`
+   online). Displays that appear later (macOS's placeholder screen when nothing real is left, other tools' virtual
+   screens) don't count. Disarmed on restore / user switches the panel on.
+3b. **Remembered panel ID**: `Displays.builtinID()` caches the last ID it saw. When the last external disappears with
+   the panel disabled, WindowServer forgets the panel entirely (`CGDisplayIsBuiltin/IsOnline(1) == -1`, placeholder
+   display appears), so scanning finds nothing — but `CGSConfigureDisplayEnabled(cachedID, true)` still works
+   (probe: panel back 1.0 s later).
 4. **No App Nap**: `ProcessInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep)` held for the app's life,
    plus `NSAppSleepDisabled = true` in Info.plist. Does not block system sleep.
 5. **Verified restore**: `restoreBuiltin()` calls `setBuiltin(true)`, checks `Displays.builtinOn` after 0.4 s, retries up
    to 3 times; clears `wantOff`.
+6. **No modal alerts for automatic failures**: `NotchArea.onError(message, userInitiated)`; automatic failures only
+   log and show "Off · last start failed" in the menu row. Alerts only right after the user flips a switch.
+7. **No Notch Area restart mid switch-off**: `pendingOff` is set between the user's "panel off" (Notch Area torn
+   down first) and the delayed panel disable; `reconcile()` won't auto-enable Notch Area or apply keep-off meanwhile.
+8. **File log** `~/Library/Logs/Clammr.log` (`clog`): every reconcile, setBuiltin result, restore attempt, watchdog
+   action, sleep/wake. NSLog output of this ad-hoc/self-signed app is not visible in `log show`.
+
+Incident 2 (same day, after defences 1–5): user switched the panel off with Notch Area on, pulled HDMI → black.
+Log + 0.25 s display sampler showed (a) reconcile restarted Notch Area during the 1.5 s pending panel-off →
+`configure: complete failed 1001` → `fail()` → modal `NSAlert` on the vanished virtual screen → main thread stuck in
+`runModal` (also ignored SIGTERM; needed `kill -9`); (b) on unplug an unknown placeholder display appeared and was
+counted as external; (c) restore then failed with "built-in display not found" because WindowServer had forgotten
+display 1. Fixed by 3, 3a, 3b, 6, 7. Verified: panel off → pull HDMI → panel back in 0.7 s.
+
+Note: a Clammr crash or `kill -9` while the panel is off leaves it off (session-scoped disable outlives the process);
+any process can re-enable it (`CGSConfigureDisplayEnabled(1, true)` from a separate script worked). On next launch the
+watchdog restores it if no external is online.
+
 Known gap: an external that is switched off/standby but still reports as online keeps counting as present (macOS gives
 no reliable signal); unplugging it, or sleep/wake (rule 1), restores the panel.
 
