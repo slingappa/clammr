@@ -565,6 +565,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var builtinRow: SwitchRowView?
     private weak var notchRow: SwitchRowView?
     private let notch = NotchArea()
+    private var watchdog: Timer?
+    private var appActivity: NSObjectProtocol?
 
     private var keepOff: Bool {
         get { UserDefaults.standard.object(forKey: "keepOff") as? Bool ?? true }
@@ -601,6 +603,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             signalSources.append(s)
         }
 
+        // Never-a-black-screen defences (design.md "Never a black screen").
+        // App Nap would delay the timers below on this windowless app; this does not block system sleep.
+        appActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                            reason: "Clammr restores the built-in display when needed")
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.watchdogTick() }
+        t.tolerance = 0.5
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+
         if useNotch {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
                 guard let self, Displays.builtinOn, !self.wantOff, self.notch.canAutoEnable else { return }
@@ -612,6 +627,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ note: Notification) {
         notch.disable(sync: true)
         if wantOff && !Displays.builtinOn { Displays.setBuiltin(true) }
+    }
+
+    // MARK: never a black screen
+
+    /// Bring the panel back, verify, retry up to 3 times.
+    private func restoreBuiltin(attempt: Int = 1) {
+        if Displays.builtinOn { wantOff = false; refreshIcon(); return }
+        Displays.setBuiltin(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self else { return }
+            if Displays.builtinOn || attempt >= 3 {
+                if !Displays.builtinOn { NSLog("Clammr: could not re-enable the built-in display") }
+                self.wantOff = false
+                self.refreshIcon()
+            } else {
+                self.restoreBuiltin(attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// Runs every 2 s regardless of notifications: panel off with no external monitor → restore.
+    private func watchdogTick() {
+        if !Displays.builtinOn && Displays.externals().isEmpty { restoreBuiltin() }
+    }
+
+    /// Never sleep with the panel off: if the external is gone on wake, the panel is simply on.
+    /// With "Keep Off After Wake" and an external still there, reconcile() turns it off again after wake.
+    @objc private func willSleep(_ note: Notification) {
+        guard wantOff, !Displays.builtinOn else { return }
+        Displays.setBuiltin(true)
+        if !keepOff { wantOff = false }
+    }
+
+    @objc private func didWake(_ note: Notification) {
+        reconcile()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.reconcile() }
     }
 
     // MARK: display change handling
@@ -636,8 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let externals = Displays.externals()
         if !Displays.builtinOn && externals.isEmpty {
-            Displays.setBuiltin(true)          // HDMI unplugged: never leave user with no screen
-            wantOff = false
+            restoreBuiltin()                   // HDMI unplugged: never leave user with no screen
         } else if wantOff && keepOff && Displays.builtinOn && !externals.isEmpty {
             notch.disable()
             Displays.setBuiltin(false)         // macOS re-enabled panel after wake/lid

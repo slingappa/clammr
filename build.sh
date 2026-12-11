@@ -45,6 +45,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>LSUIElement</key><true/>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>NSHumanReadableCopyright</key><string>© 2026 Subrahmanya Lingappa · MIT License</string>
+    <key>NSAppSleepDisabled</key><true/>
 </dict>
 </plist>
 EOF

@@ -109,6 +109,27 @@ Left-click opens menu, rebuilt on every open (`NSMenuDelegate.menuNeedsUpdate`):
 `applicationWillTerminate` and SIGINT/SIGTERM/SIGHUP: if `wantOff` → re-enable built-in.
 Panel turned off by another tool (e.g. BetterDisplay) is not touched on quit.
 
+### Never a black screen (added 2026-12-11 after a real incident)
+Incident (`pmset -g log`): external unplugged while asleep; lid opened on battery → `Wake … lid` →
+"Display is turned on" → panel still disabled by Clammr, no external → no active display → 27 s later
+`Entering Sleep state due to 'Clamshell Sleep'`. User saw only black. Causes: reconcile is driven only by
+`CGDisplayRegisterReconfigurationCallback` (no change event on wake when the external vanished during sleep);
+App Nap can delay the 0.5 s debounce on a windowless `LSUIElement` app; `setBuiltin(true)` was not verified/retried.
+Defences, layered:
+1. **Panel on before sleep**: `NSWorkspace.willSleepNotification` → if Clammr turned the panel off, re-enable it
+   synchronously (keep `wantOff`). After wake, `reconcile()`'s keepOff rule turns it off again only if an external
+   is present; otherwise the panel simply stays on.
+2. **Wake hooks**: `NSWorkspace.didWakeNotification` and `screensDidWakeNotification` → `reconcile()` immediately and
+   again after 2 s (no debounce).
+3. **Watchdog**: `Timer` every 2 s (tolerance 0.5 s, `.common` run-loop mode): panel offline AND no external online →
+   restore. Independent of any notification.
+4. **No App Nap**: `ProcessInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep)` held for the app's life,
+   plus `NSAppSleepDisabled = true` in Info.plist. Does not block system sleep.
+5. **Verified restore**: `restoreBuiltin()` calls `setBuiltin(true)`, checks `Displays.builtinOn` after 0.4 s, retries up
+   to 3 times; clears `wantOff`.
+Known gap: an external that is switched off/standby but still reports as online keeps counting as present (macOS gives
+no reliable signal); unplugging it, or sleep/wake (rule 1), restores the panel.
+
 ## Safety rules
 1. Never disable when no external display is online.
 2. Auto-restore when last external disappears.
