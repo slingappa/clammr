@@ -1,6 +1,7 @@
 // Clammr — clamshell mode without closing the lid: menu bar switches to turn the MacBook built-in display off/on
 // and to let windows use the strip beside the notch. See design.md.
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import CoreMedia
 import ScreenCaptureKit
@@ -70,7 +71,15 @@ enum Displays {
         let found = onlineBuiltin() ?? (1...64).map { CGDirectDisplayID($0) }.first { CGDisplayIsBuiltin($0) == 1 }
         idLock.lock(); defer { idLock.unlock() }
         if let found { lastBuiltinID = found; return found }
-        return lastBuiltinID
+        if let lastBuiltinID { return lastBuiltinID }
+        // Never seen in this process and ID 1 is unknown to WindowServer: the forgotten-panel state. Apple-silicon
+        // panels are display 1 (a fresh rescue process may start in exactly this state).
+        return isUnknown(1) ? 1 : nil
+    }
+
+    /// WindowServer answers -1 for display IDs it does not know (boolean_t is signed on one arch, unsigned on the other).
+    static func isUnknown(_ id: CGDirectDisplayID) -> Bool {
+        UInt32(truncatingIfNeeded: CGDisplayIsBuiltin(id)) == UInt32.max
     }
 
     static var builtinOn: Bool { onlineBuiltin() != nil }
@@ -626,6 +635,132 @@ final class PanelGuard {
     }
 }
 
+// MARK: - Rescue agent (separate process) + emergency hotkey ⌃⌥⌘B
+
+/// `Clammr --rescue`, kept alive by launchd. Independent of the main Clammr process: if that hangs or crashes with
+/// the panel off, ⌃⌥⌘B kills it and brings the panel back. See design.md "Rescue agent + emergency hotkey".
+enum Rescue {
+    static let hotkeyHint = "⌃⌥⌘B"
+    private static var hotKeyRef: EventHotKeyRef?
+    private static var watchdog: DispatchSourceTimer?
+    private static let queue = DispatchQueue(label: "clammr.rescue")
+
+    static func run() -> Never {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        clog("rescue: started pid \(getpid()) \(displayState()) builtinID=\(Displays.builtinID().map(String.init) ?? "none")")
+        registerHotKey()
+
+        let src = DispatchSource.makeTimerSource(queue: queue)
+        src.schedule(deadline: .now() + 3, repeating: 3, leeway: .seconds(1))
+        src.setEventHandler {
+            // Only the never-valid states: panel forgotten by WindowServer, or no display at all. Never acts while a
+            // real external is connected, so a deliberate panel-off is left alone.
+            let id = Displays.builtinID() ?? 1
+            guard Displays.isUnknown(id) || Displays.online().isEmpty else { return }
+            clog("rescue watchdog: \(displayState()) → enable panel")
+            enablePanel()
+        }
+        src.resume()
+        watchdog = src
+
+        app.run()
+        exit(0)
+    }
+
+    private static func registerHotKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ -> OSStatus in
+            Rescue.trigger()
+            return noErr
+        }, 1, &spec, nil, nil)
+        let hkID = EventHotKeyID(signature: OSType(0x434C_4D52), id: 1)   // 'CLMR'
+        let status = RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(cmdKey | optionKey | controlKey), hkID,
+                                         GetApplicationEventTarget(), 0, &hotKeyRef)
+        clog("rescue: hotkey \(hotkeyHint) register status \(status)")
+    }
+
+    /// Hotkey: kill every other Clammr process (SIGKILL — a hung app ignores SIGTERM), then bring the panel back.
+    static func trigger() {
+        clog("rescue: HOTKEY \(hotkeyHint) pressed: \(displayState())")
+        queue.async {
+            for pid in otherClammrPIDs() {
+                kill(pid, SIGKILL)
+                clog("rescue: killed Clammr pid \(pid)")
+            }
+            Thread.sleep(forTimeInterval: 0.5)      // its virtual display (Notch Area) goes away with it
+            let ok = enablePanel()
+            DispatchQueue.main.async { NSSound(named: ok ? "Glass" : "Basso")?.play() }
+        }
+    }
+
+    private static func otherClammrPIDs() -> [pid_t] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-x", "Clammr"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        try? p.run()
+        p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        return out.split(separator: "\n").compactMap { pid_t($0) }.filter { $0 != getpid() }
+    }
+
+    @discardableResult
+    private static func enablePanel() -> Bool {
+        for attempt in 1...3 {
+            if Displays.builtinOn { clog("rescue: panel on"); return true }
+            Displays.setBuiltin(true)
+            Thread.sleep(forTimeInterval: 0.5)
+            if !Displays.builtinOn { clog("rescue: enable attempt \(attempt) failed: \(displayState())") }
+        }
+        let ok = Displays.builtinOn
+        clog(ok ? "rescue: panel on" : "rescue: GAVE UP")
+        return ok
+    }
+}
+
+/// Installs/refreshes the per-user LaunchAgent that keeps `Clammr --rescue` running.
+enum RescueAgent {
+    static let label = "local.clammr.rescue"
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static func ensureInstalled() {
+        guard let exe = Bundle.main.executableURL?.path else { return }
+        let dict: [String: Any] = [
+            "Label": label,
+            "ProgramArguments": [exe, "--rescue"],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Interactive",
+            "LimitLoadToSessionType": "Aqua",
+        ]
+        guard let data = try? PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0) else { return }
+        let domain = "gui/\(getuid())"
+        let current = try? Data(contentsOf: plistURL)
+        if current == data && launchctl(["print", "\(domain)/\(label)"]) == 0 { return }   // up to date and running
+        try? FileManager.default.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        do { try data.write(to: plistURL) } catch { clog("rescue agent: write failed \(error)"); return }
+        _ = launchctl(["bootout", "\(domain)/\(label)"])
+        let st = launchctl(["bootstrap", domain, plistURL.path])
+        clog("rescue agent: installed for \(exe), bootstrap status \(st)")
+    }
+
+    @discardableResult
+    private static func launchctl(_ args: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -693,6 +828,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
         startWatchdog()
+        RescueAgent.ensureInstalled()          // separate process with the ⌃⌥⌘B emergency hotkey
 
         if useNotch {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -867,6 +1003,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshIcon()
         menu.addItem(.separator())
 
+        let hint = NSMenuItem(title: "Emergency restore: \(Rescue.hotkeyHint)", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        menu.addItem(hint)
+
         let keep = NSMenuItem(title: "Keep Off After Wake/Reconnect", action: #selector(toggleKeepOff), keyEquivalent: "")
         keep.target = self
         keep.state = keepOff ? .on : .off
@@ -960,6 +1100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       "\(error.localizedDescription)\nAdd Clammr manually in System Settings → General → Login Items.")
         }
     }
+}
+
+if CommandLine.arguments.contains("--rescue") {
+    Rescue.run()                               // separate process kept alive by launchd; never returns
 }
 
 let app = NSApplication.shared

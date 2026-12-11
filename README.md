@@ -107,11 +107,20 @@ The icon shows a slash while the built-in display is off.
 
 ## If your screen goes black
 
-The change only lasts for the current login session. To recover:
+Clammr brings the built-in display back by itself when the external monitor goes away — unplugged, while awake or asleep — usually within a second or two.
 
-- Unplug the external monitor — Clammr turns the built-in display back on, or
-- Quit Clammr (`killall Clammr` in Terminal) — quitting restores the display, or
-- Log out / restart.
+If it ever stays black anyway, press **⌃⌥⌘B** (Control-Option-Command-B). A small helper that runs separately from Clammr force-quits Clammr and turns the built-in display back on, then plays a sound. It works even if Clammr has frozen or crashed, and it also brings the display back on its own if Clammr crashed while the display was off and nothing else is connected.
+
+Other ways out: plug the external monitor back in, quit Clammr, or log out / restart (the change only lasts for the current login session).
+
+Diagnostics are written to `~/Library/Logs/Clammr.log`.
+
+The helper is a per-user LaunchAgent (`local.clammr.rescue`) that Clammr installs at launch. To remove it:
+
+```sh
+launchctl bootout gui/$(id -u)/local.clammr.rescue
+rm ~/Library/LaunchAgents/local.clammr.rescue.plist
+```
 
 ## How it works
 

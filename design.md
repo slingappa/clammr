@@ -158,6 +158,28 @@ watchdog restores it if no external is online.
 Known gap: an external that is switched off/standby but still reports as online keeps counting as present (macOS gives
 no reliable signal); unplugging it, or sleep/wake (rule 1), restores the panel.
 
+### Rescue agent + emergency hotkey ⌃⌥⌘B (added 2026-12-11)
+Last line of defence for anything above failing, Clammr hanging, or Clammr crashing with the panel off (the disable
+outlives the process). Must not depend on the Clammr process, so it is a **separate process**:
+- Same executable, started as `Clammr --rescue` by a per-user LaunchAgent `local.clammr.rescue`
+  (`~/Library/LaunchAgents/local.clammr.rescue.plist`: `ProgramArguments [<exe>, --rescue]`, `RunAtLoad`, `KeepAlive`,
+  `ProcessType Interactive`, `LimitLoadToSessionType Aqua`). The main app writes/refreshes the plist at every launch
+  (executable path may change) and (re)loads it with `launchctl bootout` + `launchctl bootstrap gui/<uid>`.
+- `--rescue` mode (top of `main`, before any AppDelegate): `NSApplication` with activation policy `.prohibited`
+  (no Dock icon, no menu bar item), Carbon `RegisterEventHotKey` for ⌃⌥⌘B (`kVK_ANSI_B`, control+option+command;
+  works without Accessibility permission), and its own watchdog every 3 s.
+- Hotkey action: force-kill every other `Clammr` process (`pgrep -x Clammr`, excluding its own pid, `SIGKILL` — a hung
+  main app ignores SIGTERM), wait 0.5 s (its virtual display goes away with it), `setBuiltin(true)` up to 3 tries,
+  play the "Glass" sound (feedback with a black screen), log everything to `Clammr.log` with a `rescue:` prefix.
+  It does not relaunch Clammr.
+- Rescue watchdog: panel ID unknown to WindowServer (`CGDisplayIsBuiltin(id) == -1`, the "forgotten panel" state that
+  only occurs when no real display is left) or no display online at all → `setBuiltin(true)`. Never acts while a real
+  external is connected, so it does not fight a deliberate panel-off.
+- `Displays.builtinID()` falls back to ID 1 when nothing was ever seen and ID 1 is unknown (-1): Apple-silicon panels
+  are display 1; a fresh rescue process may start in the forgotten state.
+- Menu shows a disabled hint row "Emergency restore: ⌃⌥⌘B".
+- Remove: `launchctl bootout gui/$(id -u)/local.clammr.rescue; rm ~/Library/LaunchAgents/local.clammr.rescue.plist`.
+
 ## Safety rules
 1. Never disable when no external display is online.
 2. Auto-restore when last external disappears.
@@ -216,3 +238,6 @@ Goal was to let app windows use the 32-pt strip beside the notch (14" MBP, 1512x
 - Menu polish: switch rows use fixed geometry (switch pinned 14 pt from the right, labels truncate) so both switches
   align; `NotchGlyph` drawn on `ClamIcon`'s footprint (same base bar, same height) so the icons match in size.
 - Untested: with an external monitor connected; sleep/wake while on; lid close while on.
+Verified 2026-12-11 (HDMI unplugged, panel only, Notch Area on): (1) ⌃⌥⌘B via System Events → rescue killed main
+Clammr in 30 ms, virtual display gone, panel on, rescue still running under launchd. (2) Main Clammr not running,
+panel disabled with no display left → rescue watchdog saw placeholder display 102, re-enabled panel ID 1 ~1.5 s later.
